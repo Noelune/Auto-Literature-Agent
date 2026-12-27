@@ -416,14 +416,14 @@ class TestProjectFiles(unittest.TestCase):
     def test_docker_and_ci_exclude_sensitive_runtime_artifacts(self):
         dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
         dockerignore = (PROJECT_ROOT / ".dockerignore").read_text(encoding="utf-8")
-        workflow = (PROJECT_ROOT / ".github" / "workflows" / "test.yml").read_text(
+        workflow = (PROJECT_ROOT / ".github" / "workflows" / "ci.yml").read_text(
             encoding="utf-8"
         )
 
         self.assertIn("USER app", dockerfile)
         self.assertNotIn("build-essential", dockerfile)
         self.assertIn(".env*", dockerignore)
-        self.assertIn("python -m unittest discover -s tests -v", workflow)
+        self.assertIn("python -m pytest", workflow)
 
 
 class TestMainPipeline(unittest.TestCase):
