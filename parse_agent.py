@@ -4,17 +4,27 @@ parse_agent.py — 解析 Agent
 职责：读取 PDF 文本 → 调用大模型 API 提取结构化参数 → 输出 JSON
 """
 
+from __future__ import annotations
+
 import argparse
+import importlib
 import json
 import logging
 import os
 import sys
 import time
 from glob import glob
-from typing import Optional
+from typing import Any, Optional
 
-import pdfplumber
-from openai import OpenAI
+try:
+    import pdfplumber
+except ImportError:
+    pdfplumber = None
+
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
 
 # ---------------------------------------------------------------------------
 # Logging 配置（独立 Handler，避免被主调度器重复配置）
@@ -38,6 +48,7 @@ ENV_BASE_URL = "LLM_BASE_URL"
 ENV_MODEL_NAME = "LLM_MODEL_NAME"
 
 DEFAULT_MAX_CHARS = 12000
+LLM_TIMEOUT_SECONDS = 60
 
 # ---------------------------------------------------------------------------
 # System Prompt
@@ -67,6 +78,50 @@ Do NOT include markdown code blocks, explanations, or any text outside the JSON:
 # PDF 文本提取
 # ---------------------------------------------------------------------------
 
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("必须是整数") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("必须是正整数")
+    return parsed
+
+
+def _clean_text(raw: str) -> str:
+    cleaned = raw.replace("\r\n", "\n")
+    cleaned = "".join(
+        character if character.isprintable() or character in "\n\t " else " "
+        for character in cleaned
+    )
+
+    processed_lines = []
+    for line in cleaned.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            processed_lines.append("")
+        elif stripped.endswith((".", "?", "!", ":", ";")):
+            processed_lines.append(stripped)
+        else:
+            processed_lines.append(stripped + " ")
+
+    cleaned = "\n".join(processed_lines)
+    while "\n\n\n" in cleaned:
+        cleaned = cleaned.replace("\n\n\n", "\n\n")
+    return cleaned
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    marker = "\n\n[...文本已截断，保留开头和结尾...]\n\n"
+    if max_chars <= len(marker):
+        return text[:max_chars]
+    available = max_chars - len(marker)
+    head_chars = (available + 1) // 2
+    tail_chars = available - head_chars
+    return f"{text[:head_chars]}{marker}{text[-tail_chars:]}"
+
 def read_pdf(filepath: str, max_chars: int = DEFAULT_MAX_CHARS) -> Optional[str]:
     """读取 PDF 并提取清洗后的纯文本。
 
@@ -77,56 +132,34 @@ def read_pdf(filepath: str, max_chars: int = DEFAULT_MAX_CHARS) -> Optional[str]
     Returns:
         清洗后的文本字符串，失败则返回 None。
     """
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
+        raise ValueError("max_chars 必须是正整数")
+
     logger.info('📖  Reading PDF: %s', os.path.basename(filepath))
 
+    pages_text = []
     try:
         with pdfplumber.open(filepath) as pdf:
-            pages_text = []
-            for page in pdf.pages:
-                text = page.extract_text()
+            for page_number, page in enumerate(pdf.pages, 1):
+                try:
+                    text = page.extract_text()
+                except Exception as exc:
+                    logger.warning("⚠️  Page %d text extraction failed: %s", page_number, str(exc))
+                    continue
                 if text:
                     pages_text.append(text)
-    except Exception as e:
-        logger.error("❌  PDF read error: %s", str(e))
+    except Exception as exc:
+        logger.error("❌  PDF read error: %s", str(exc))
         return None
 
     if not pages_text:
         logger.warning("⚠️  No extractable text found (possibly scanned document)")
         return None
 
-    raw = "\n".join(pages_text)
-
-    # ---------- 文本清洗 ----------
-    # 1. 统一换行符
-    cleaned = raw.replace("\r\n", "\n")
-
-    # 2. 移除不可打印字符（保留 \n \t 和空格）
-    cleaned = "".join(
-        c if c.isprintable() or c in "\n\t " else " " for c in cleaned
-    )
-
-    # 3. 合并跨行断句（学术 PDF 常见：一行内句子被截断）
-    lines = cleaned.split("\n")
-    processed_lines = []
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped == "":
-            processed_lines.append("")
-        elif stripped.endswith((".", "?", "!", ":", ";")):
-            processed_lines.append(stripped)
-        else:
-            processed_lines.append(stripped + " ")
-
-    cleaned = "\n".join(processed_lines)
-
-    # 4. 压缩连续空行为一个
-    while "\n\n\n" in cleaned:
-        cleaned = cleaned.replace("\n\n\n", "\n\n")
-
-    # 5. 截断
+    cleaned = _clean_text("\n".join(pages_text))
     if len(cleaned) > max_chars:
         logger.info("✂️  Truncated from %d to %d characters", len(cleaned), max_chars)
-        cleaned = cleaned[:max_chars]
+        cleaned = _truncate_text(cleaned, max_chars)
 
     logger.info("✅  Extracted %d characters from %s", len(cleaned), os.path.basename(filepath))
     return cleaned
@@ -155,7 +188,25 @@ def _build_llm_client() -> Optional[tuple[OpenAI, str]]:
         )
         return None
 
-    return OpenAI(base_url=base_url, api_key=api_key), model
+    return OpenAI(
+        base_url=base_url,
+        api_key=api_key,
+        timeout=LLM_TIMEOUT_SECONDS,
+    ), model
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "status", None)
+    if status is not None:
+        try:
+            status_code = int(status)
+        except (TypeError, ValueError):
+            status_code = None
+        if status_code is not None:
+            return status_code in (408, 409, 429) or status_code >= 500
+    return isinstance(exc, (TimeoutError, ConnectionError, OSError))
 
 
 def call_llm(system_prompt: str, user_text: str, max_retries: int = 3) -> Optional[str]:
@@ -169,6 +220,9 @@ def call_llm(system_prompt: str, user_text: str, max_retries: int = 3) -> Option
     Returns:
         API 返回的原始文本，失败则返回 None。
     """
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries <= 0:
+        raise ValueError("max_retries 必须是正整数")
+
     client_info = _build_llm_client()
     if client_info is None:
         return None
@@ -195,21 +249,25 @@ def call_llm(system_prompt: str, user_text: str, max_retries: int = 3) -> Option
             logger.info("✅  LLM response received (%d characters)", len(content))
 
             # 记录 token 用量（如 API 返回）
-            if response.usage:
+            usage = getattr(response, "usage", None)
+            if usage:
                 logger.info(
                     "📊  Token usage — prompt: %d, completion: %d, total: %d",
-                    response.usage.prompt_tokens,
-                    response.usage.completion_tokens,
-                    response.usage.total_tokens,
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.total_tokens,
                 )
 
             return content
 
-        except Exception as e:
+        except Exception as exc:
             logger.warning(
                 "⚠️  LLM API attempt %d/%d failed: %s",
-                attempt, max_retries, str(e),
+                attempt, max_retries, str(exc),
             )
+            if not _is_retryable_error(exc):
+                logger.error("❌  LLM API returned a non-retryable error")
+                return None
             if attempt < max_retries:
                 logger.info("🔄  Retrying in 3 seconds...")
                 time.sleep(3)
@@ -223,6 +281,76 @@ def call_llm(system_prompt: str, user_text: str, max_retries: int = 3) -> Option
 # ---------------------------------------------------------------------------
 # JSON 解析
 # ---------------------------------------------------------------------------
+
+REQUIRED_FIELDS = ("innovation", "synthesis_conditions", "performance_metrics")
+
+
+def _normalize_result(data: dict) -> dict:
+    missing = [field for field in REQUIRED_FIELDS if field not in data]
+    if missing:
+        return {"error": "missing_fields", "missing_fields": missing}
+    if not isinstance(data["performance_metrics"], list):
+        return {"error": "invalid_performance_metrics"}
+
+    normalized = dict(data)
+    normalized["innovation"] = (
+        "" if data["innovation"] is None else str(data["innovation"])
+    )
+    if data["synthesis_conditions"] is not None:
+        normalized["synthesis_conditions"] = str(data["synthesis_conditions"])
+
+    metrics = []
+    for index, metric in enumerate(data["performance_metrics"]):
+        if not isinstance(metric, dict):
+            logger.warning("⚠️  Ignoring invalid performance metric at index %d", index)
+            continue
+        metrics.append(
+            {
+                "metric": str(metric.get("metric") or ""),
+                "value": metric.get("value"),
+                "unit": str(metric.get("unit") or ""),
+            }
+        )
+    normalized["performance_metrics"] = metrics
+    return normalized
+
+
+def _require_pdfplumber() -> Any:
+    global pdfplumber
+    if pdfplumber is None:
+        try:
+            pdfplumber = importlib.import_module("pdfplumber")
+        except ImportError as exc:
+            message = "缺少可选依赖 pdfplumber，请先安装 requirements.txt 中的依赖"
+            logger.error("❌  %s", message)
+            raise RuntimeError(message) from exc
+    return pdfplumber
+
+
+def _require_openai() -> Any:
+    global OpenAI
+    if OpenAI is None:
+        try:
+            OpenAI = importlib.import_module("openai").OpenAI
+        except (ImportError, AttributeError) as exc:
+            message = "缺少可选依赖 openai，请先安装 requirements.txt 中的依赖"
+            logger.error("❌  %s", message)
+            raise RuntimeError(message) from exc
+    return OpenAI
+
+
+def _extract_json_object(text: str) -> Optional[dict]:
+    decoder = json.JSONDecoder()
+    for index, character in enumerate(text):
+        if character != "{":
+            continue
+        try:
+            data, _ = decoder.raw_decode(text[index:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
 
 def parse_json_response(raw: str) -> dict:
     """解析 LLM 返回的 JSON，自动剥离 markdown 代码块包裹。
@@ -240,40 +368,26 @@ def parse_json_response(raw: str) -> dict:
 
     # 去除 ```json ... ``` 或 ``` ... ``` 包裹
     if text.startswith("```"):
-        first_newline = text.find("\n")
-        last_backtick = text.rfind("```")
-        if first_newline != -1 and last_backtick != -1:
-            text = text[first_newline:last_backtick].strip()
-        elif last_backtick != -1:
-            text = text[3:last_backtick].strip()
-        else:
-            text = text[3:].strip()
+        lines = text.splitlines()
+        text = "\n".join(lines[1:]) if len(lines) > 1 else ""
+        if text.rstrip().endswith("```"):
+            text = text.rstrip()[:-3].rstrip()
 
-    # 尝试标准解析
     try:
         data = json.loads(text)
-        if isinstance(data, dict):
-            logger.info("📋  JSON parsed: innovation / synthesis_conditions / performance_metrics")
-            return data
-        logger.warning("⚠️  JSON parsed but root is not a dict (type=%s)", type(data).__name__)
-        return {"error": "root_not_dict", "data": data}
     except json.JSONDecodeError:
-        pass
+        data = _extract_json_object(text)
 
-    # 容错：尝试提取最外层 { ... } 包裹的内容
-    brace_start = text.find("{")
-    brace_end = text.rfind("}")
-    if brace_start != -1 and brace_end != -1 and brace_end > brace_start:
-        try:
-            data = json.loads(text[brace_start : brace_end + 1])
-            if isinstance(data, dict):
-                logger.info("📋  JSON parsed (extracted from braces)")
-                return data
-        except json.JSONDecodeError:
-            pass
+    if not isinstance(data, dict):
+        logger.warning("⚠️  JSON root is not a dict")
+        return {"error": "root_not_dict", "data": data}
 
-    logger.error("❌  JSON parse failed — raw preview: %s ...", text[:200])
-    return {"error": "parse_failed", "raw_preview": text[:500]}
+    normalized = _normalize_result(data)
+    if "error" in normalized:
+        logger.error("❌  JSON schema validation failed: %s", normalized["error"])
+        return normalized
+    logger.info("📋  JSON parsed: innovation / synthesis_conditions / performance_metrics")
+    return normalized
 
 
 # ---------------------------------------------------------------------------
@@ -324,7 +438,7 @@ def main() -> None:
     target.add_argument("--dir", type=str, help="批量处理目录下的所有 PDF")
     parser.add_argument("--output", "-o", type=str, default=None,
                         help="输出 JSON 文件路径（可选）")
-    parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS,
+    parser.add_argument("--max-chars", type=_positive_int, default=DEFAULT_MAX_CHARS,
                         help=f"LLM 输入最大字符数（默认: {DEFAULT_MAX_CHARS})")
     args = parser.parse_args()
 
@@ -341,6 +455,7 @@ def main() -> None:
 
     # 逐个处理
     results = []
+    has_failures = False
     for pdf_path in pdf_files:
         result = extract_paper_info(pdf_path, max_chars=args.max_chars)
         results.append(result)
@@ -348,6 +463,7 @@ def main() -> None:
         if "error" not in result:
             print("\n" + json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         else:
+            has_failures = True
             logger.warning("⚠️  Skipped %s: %s",
                            os.path.basename(pdf_path), result["error"])
 
@@ -357,6 +473,9 @@ def main() -> None:
         with open(args.output, "w", encoding="utf-8") as f:
             json.dump(results, f, ensure_ascii=False, indent=2)
         logger.info("💾  Results saved to: %s", args.output)
+
+    if has_failures:
+        sys.exit(1)
 
     logger.info("🎉  All done! Processed %d paper(s).", len(results))
 

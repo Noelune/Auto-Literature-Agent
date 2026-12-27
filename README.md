@@ -119,11 +119,11 @@ python main.py --query "solid-state battery electrolytes"
 </tr>
 <tr>
   <td width="50%">
-    <h3>🐳 Docker 可部署</h3>
-    <p>提供生产级 Dockerfile，一行命令构建镜像，适合服务器/集群批量运行。</p>
+    <h3>🐳 Docker 可运行</h3>
+    <p>提供最小运行镜像；容器入口与本地 CLI 相同，启动时仍需传入查询参数和 LLM 配置。</p>
   </td>
   <td width="50%">
-    <h3>📦 轻量零依赖框架</h3>
+    <h3>📦 轻量依赖框架</h3>
     <p>纯 Python 实现，不依赖 LangChain 等重型框架。核心依赖仅 4 个包，易于二次开发和定制。</p>
   </td>
 </tr>
@@ -145,7 +145,7 @@ python main.py --query "solid-state battery electrolytes"
 git clone https://github.com/zhaowei666666/Auto-Literature-Agent.git
 cd Auto-Literature-Agent
 
-# 2. 安装依赖（4 个轻量包）
+# 2. 安装依赖（4 个运行时包）
 pip install -r requirements.txt
 
 # 3. 配置 API（二选一）
@@ -174,7 +174,7 @@ export LLM_MODEL_NAME="deepseek-chat"
 | 变量 | 说明 | 是否必填 | 示例 |
 |------|------|----------|------|
 | `LLM_API_KEY` | 大模型 API 密钥 | ✅ 是 | `sk-xxxx....` |
-| `LLM_BASE_URL` | API 基础地址（须以 `/v1` 结尾） | ✅ 是 | `https://api.deepseek.com/v1` |
+| `LLM_BASE_URL` | OpenAI 兼容 API 基础地址 | ✅ 是 | `https://api.deepseek.com/v1` |
 | `LLM_MODEL_NAME` | 模型名称 | ✅ 是 | `deepseek-chat` / `gpt-4o` / `qwen-plus` |
 
 ### 支持的模型服务商
@@ -185,7 +185,6 @@ export LLM_MODEL_NAME="deepseek-chat"
 | **OpenAI** | `https://api.openai.com/v1` | `gpt-4o`, `gpt-4-turbo` |
 | **通义千问** | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus`, `qwen-max` |
 | **智谱 GLM** | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-plus` |
-| **Anthropic** | `https://api.anthropic.com` | `claude-sonnet-4-20250514` |
 | **本地 vLLM** | `http://localhost:8000/v1` | `your-model-name` |
 
 ---
@@ -198,6 +197,8 @@ export LLM_MODEL_NAME="deepseek-chat"
 # 单次搜索 → 解析 → 归档
 python main.py --query "photocatalytic materials water treatment"
 ```
+
+主入口每次运行检索并处理最新匹配的 1 篇论文；失败时返回非零退出码。
 
 ### 批量搜索示例
 
@@ -229,6 +230,17 @@ python parse_agent.py --dir pdfs/
 python archive_agent.py -i results.json
 ```
 
+直接运行 `parse_agent.py` 时需要先将 `LLM_API_KEY`、`LLM_BASE_URL` 和 `LLM_MODEL_NAME` 导出到当前环境；只有 `main.py` 会自动尝试加载当前目录的 `.env`。四个 CLI 的 `--help` 不要求安装外部运行时依赖。
+
+### Docker
+
+```bash
+docker build -t auto-literature-agent .
+docker run --rm auto-literature-agent --query "quantum computing"
+```
+
+镜像只复制运行所需的 Python 文件，不包含本地 PDF、报告、测试或环境文件。
+
 ---
 
 ## 📂 Project Structure
@@ -245,6 +257,8 @@ Auto-Literature-Agent/
 ├── pdfs/                # 📎 PDF 存储目录
 ├── outputs/             # 📄 Markdown 报告输出目录
 ├── .gitignore
+├── .dockerignore
+├── .github/workflows/test.yml
 ├── LICENSE              # MIT 协议
 └── README.md
 ```
