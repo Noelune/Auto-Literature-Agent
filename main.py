@@ -10,7 +10,11 @@ import logging
 import os
 import sys
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv() -> bool:
+        return False
 
 import search_agent
 import parse_agent
@@ -45,6 +49,59 @@ BANNER = r"""
 """
 
 
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("必须是整数") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("必须是正整数")
+    return parsed
+
+
+def _query_arg(value: str) -> str:
+    query = value.strip()
+    if not query:
+        raise argparse.ArgumentTypeError("查询内容不能为空")
+    return query
+
+
+def _directory_arg(value: str) -> str:
+    path = os.fspath(value).strip()
+    if not path:
+        raise argparse.ArgumentTypeError("目录路径不能为空")
+    if "\x00" in path:
+        raise argparse.ArgumentTypeError("目录路径包含非法字符")
+    return path
+
+
+def _validate_pipeline_args(
+    query: str,
+    max_chars: int,
+    output_dir: str,
+    pdf_dir: str,
+) -> tuple[str, int, str, str]:
+    normalized_query = _query_arg(query)
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0:
+        raise ValueError("max_chars 必须是正整数")
+    normalized_output_dir = _directory_arg(output_dir)
+    normalized_pdf_dir = _directory_arg(pdf_dir)
+    return normalized_query, max_chars, normalized_output_dir, normalized_pdf_dir
+
+
+def _ensure_directories(*directories: str) -> bool:
+    for directory in directories:
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except (OSError, ValueError) as exc:
+            logger.error("目录创建失败 [%s]: %s", directory, exc)
+            return False
+        if not os.path.isdir(directory):
+            logger.error("路径不是目录 [%s]", directory)
+            return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
@@ -68,6 +125,12 @@ def run_pipeline(
     Returns:
         最终 Markdown 报告路径，失败则返回 None。
     """
+    query, max_chars, output_dir, pdf_dir = _validate_pipeline_args(
+        query, max_chars, output_dir, pdf_dir
+    )
+    if not _ensure_directories(output_dir, pdf_dir):
+        return None
+
     logger.info("=" * 59)
     logger.info("  收到指令，开始分解任务...")
     logger.info("  用户请求: \"%s\"", query)
@@ -183,51 +246,38 @@ def main() -> None:
     )
     parser.add_argument(
         "-q", "--query",
-        type=str,
+        type=_query_arg,
         required=True,
         help='学术关键词，例如 "新型光催化降解材料" 或 "solid-state battery electrolytes"',
     )
     parser.add_argument(
         "--max-chars",
-        type=int,
+        type=_positive_int,
         default=12000,
         help="LLM 输入最大字符数（默认: 12000）",
     )
     parser.add_argument(
         "--output-dir",
-        type=str,
+        type=_directory_arg,
         default="outputs",
         help="Markdown 报告输出目录（默认: outputs）",
     )
     parser.add_argument(
         "--pdf-dir",
-        type=str,
+        type=_directory_arg,
         default="pdfs",
         help="PDF 下载目录（默认: pdfs）",
     )
     args = parser.parse_args()
 
-    # 检查 LLM 环境变量是否配置
-    required_envs = ["LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL_NAME"]
-    missing_envs = [v for v in required_envs if not os.environ.get(v)]
-    if missing_envs:
-        logger.warning(
-            "⚠️  检测到 LLM 环境变量未完全配置: %s\n"
-            "    Parse Agent 阶段将因缺少 API 凭据而失败。\n"
-            "    请设置:\n"
-            "      set LLM_API_KEY=sk-your-key\n"
-            "      set LLM_BASE_URL=https://api.example.com/v1\n"
-            "      set LLM_MODEL_NAME=your-model",
-            ", ".join(missing_envs),
-        )
-        logger.warning("继续执行，但 Parse Agent 阶段将跳过 LLM 调用。")
-
-    run_pipeline(
+    report_path = run_pipeline(
         query=args.query,
         max_chars=args.max_chars,
         output_dir=args.output_dir,
         pdf_dir=args.pdf_dir,
     )
+    if report_path is None:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

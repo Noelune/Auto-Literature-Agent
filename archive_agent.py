@@ -5,10 +5,12 @@ archive_agent.py — 归档 Agent
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import os
 import sys
+import tempfile
 from datetime import datetime
 from typing import Optional
 
@@ -30,6 +32,77 @@ if not logger.handlers:
 # ---------------------------------------------------------------------------
 # Markdown 报告生成
 # ---------------------------------------------------------------------------
+
+def _escape_markdown(value: object, table_cell: bool = False) -> str:
+    text = str(value)
+    for character in ("\\", "`", "*", "_", "[", "]", "|", "#", ">"):
+        text = text.replace(character, f"\\{character}")
+    if table_cell:
+        text = text.replace("\r\n", "<br>").replace("\n", "<br>")
+    return text
+
+
+def _escape_url(value: object) -> str:
+    return str(value).replace("\\", "%5C").replace(" ", "%20").replace(")", "%29")
+
+
+def _arxiv_id(url: str) -> str:
+    if "/abs/" not in url:
+        return ""
+    return url.split("/abs/", 1)[1].split("?", 1)[0].strip()
+
+
+def _existing_report_contains(filepath: str, value: str) -> bool:
+    if not value or not os.path.exists(filepath):
+        return False
+    try:
+        with open(filepath, "r", encoding="utf-8") as report_file:
+            return value in report_file.read()
+    except (OSError, UnicodeError):
+        return False
+
+
+def _report_filepath(
+    output_dir: str,
+    safe_title: str,
+    arxiv_url: str,
+    content_signature: str,
+) -> str:
+    base_path = os.path.join(output_dir, f"{safe_title}.md")
+    if not os.path.exists(base_path):
+        return base_path
+    if _existing_report_contains(base_path, arxiv_url):
+        return base_path
+
+    suffix_source = _arxiv_id(arxiv_url) or content_signature
+    suffix = _sanitize_filename(suffix_source, max_len=32)
+    candidate = os.path.join(output_dir, f"{safe_title}-{suffix}.md")
+    counter = 2
+    while os.path.exists(candidate):
+        if _existing_report_contains(candidate, arxiv_url):
+            return candidate
+        candidate = os.path.join(output_dir, f"{safe_title}-{suffix}-{counter}.md")
+        counter += 1
+    return candidate
+
+
+def _atomic_write(filepath: str, content: str) -> None:
+    directory = os.path.dirname(filepath) or "."
+    file_descriptor, temporary_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(filepath)}.",
+        suffix=".tmp",
+        dir=directory,
+    )
+    try:
+        with os.fdopen(file_descriptor, "w", encoding="utf-8", newline="\n") as report_file:
+            report_file.write(content)
+        os.replace(temporary_path, filepath)
+    except Exception:
+        try:
+            os.unlink(temporary_path)
+        except FileNotFoundError:
+            pass
+        raise
 
 def _sanitize_filename(title: str, max_len: int = 80) -> str:
     """将论文标题转为安全的文件名。"""
@@ -57,42 +130,57 @@ def generate_report(
     Returns:
         生成的 .md 文件路径，失败返回 None。
     """
-    title = (paper_meta.get("title") or "Untitled").strip()
+    if not isinstance(paper_meta, dict) or not isinstance(extracted_data, dict):
+        logger.error("❌  报告输入必须是对象")
+        return None
+
+    title = str(paper_meta.get("title") or "Untitled").strip()
     safe_title = _sanitize_filename(title)
-    filename = f"{safe_title}.md"
-    filepath = os.path.join(output_dir, filename)
+    output_dir = os.fspath(output_dir).strip()
+    if not output_dir or "\x00" in output_dir:
+        logger.error("❌  输出目录无效: %s", output_dir)
+        return None
+
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+        if not os.path.isdir(output_dir):
+            logger.error("❌  输出路径不是目录: %s", output_dir)
+            return None
+    except (OSError, ValueError) as exc:
+        logger.error("❌  输出目录创建失败: %s", str(exc))
+        return None
 
     # ---------- 组装 Markdown ----------
     md = ""
 
     # 标题区
-    md += f"# {title}\n\n"
+    md += f"# {_escape_markdown(title)}\n\n"
     md += "> 📄 **AI 自动生成报告** ·  "
     md += f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
     md += "---\n\n"
 
     # 一、论文元数据
-    authors = paper_meta.get("authors", "N/A")
-    category = paper_meta.get("category", "N/A")
-    arxiv_url = paper_meta.get("arxiv_url", "")
-    abstract = (paper_meta.get("abstract") or "N/A").strip()
+    authors = str(paper_meta.get("authors") or "N/A")
+    category = str(paper_meta.get("category") or "N/A")
+    arxiv_url = str(paper_meta.get("arxiv_url") or "").strip()
+    abstract = str(paper_meta.get("abstract") or "N/A").strip()
 
     md += "## 📋 论文元数据\n\n"
     md += "| 字段 | 内容 |\n"
     md += "|------|------|\n"
-    md += f"| **标题** | {title} |\n"
-    md += f"| **作者** | {authors} |\n"
-    md += f"| **分类** | `{category}` |\n"
+    md += f"| **标题** | {_escape_markdown(title, table_cell=True)} |\n"
+    md += f"| **作者** | {_escape_markdown(authors, table_cell=True)} |\n"
+    md += f"| **分类** | `{_escape_markdown(category)}` |\n"
     if arxiv_url:
         arxiv_id = arxiv_url.split("/abs/")[-1] if "/abs/" in arxiv_url else arxiv_url
-        md += f"| **ArXiv** | [{arxiv_id}]({arxiv_url}) |\n"
+        md += f"| **ArXiv** | [{_escape_markdown(arxiv_id)}]({_escape_url(arxiv_url)}) |\n"
     if pdf_path:
-        md += f"| **本地 PDF** | `{os.path.normpath(pdf_path)}` |\n"
+        md += f"| **本地 PDF** | `{_escape_markdown(os.path.normpath(pdf_path))}` |\n"
     md += "\n"
 
     # 二、研究摘要
     md += "## 📝 研究摘要\n\n"
-    md += f"{abstract}\n\n"
+    md += f"{_escape_markdown(abstract)}\n\n"
 
     # 三、AI 提取信息
     md += "## 🔬 AI 信息提取结果\n\n"
@@ -101,13 +189,13 @@ def generate_report(
     innovation = extracted_data.get("innovation")
     if innovation and str(innovation).strip().lower() not in ("n/a", "null", ""):
         md += "### 💡 核心创新点\n\n"
-        md += f"> {innovation}\n\n"
+        md += f"> {_escape_markdown(innovation)}\n\n"
 
     # 3.2 合成/制备条件
     synthesis = extracted_data.get("synthesis_conditions")
     if synthesis and str(synthesis).strip().lower() not in ("n/a", "null", ""):
         md += "### ⚗️ 合成 / 制备条件\n\n"
-        md += f"{synthesis}\n\n"
+        md += f"{_escape_markdown(synthesis)}\n\n"
 
     # 3.3 关键性能指标
     metrics = extracted_data.get("performance_metrics", [])
@@ -115,34 +203,49 @@ def generate_report(
         md += "### 📊 关键性能指标\n\n"
         md += "| 指标 | 数值 | 单位 |\n"
         md += "|------|------|------|\n"
-        for m in metrics:
-            metric = (m.get("metric") or "").strip()
-            value = m.get("value")
-            unit = (m.get("unit") or "").strip()
+        for index, metric_data in enumerate(metrics):
+            if not isinstance(metric_data, dict):
+                logger.warning("⚠️  跳过无效性能指标 #%d", index + 1)
+                continue
+            metric = str(metric_data.get("metric") or "").strip()
+            value = metric_data.get("value")
+            unit = str(metric_data.get("unit") or "").strip()
             value_str = str(value) if value is not None else "—"
-            md += f"| {metric} | {value_str} | {unit} |\n"
+            md += (
+                f"| {_escape_markdown(metric, table_cell=True)} | "
+                f"{_escape_markdown(value_str, table_cell=True)} | "
+                f"{_escape_markdown(unit, table_cell=True)} |\n"
+            )
         md += "\n"
 
     # 原始 JSON 附件
     md += "---\n\n"
     md += "### 📎 附录：原始提取数据\n\n"
     formatted_json = json.dumps(extracted_data, ensure_ascii=False, indent=2)
-    md += f"```json\n{formatted_json}\n```\n\n"
+    escaped_json = formatted_json.replace("```", "\\`\\`\\`")
+    md += f"````json\n{escaped_json}\n````\n\n"
 
     # 页脚
     md += "---\n"
     md += f"*🕒 报告生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  |  "
     md += "由 AI Agent 系统自动生成*\n"
 
-    # ---------- 写入文件 ----------
+    content_signature = hashlib.sha256(
+        json.dumps(
+            {"paper_meta": paper_meta, "extracted_data": extracted_data},
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()[:12]
+    filepath = _report_filepath(output_dir, safe_title, arxiv_url, content_signature)
+
     try:
-        os.makedirs(output_dir, exist_ok=True)
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write(md)
+        _atomic_write(filepath, md)
         logger.info("✅  Markdown 报告已生成: %s", filepath)
         return filepath
-    except OSError as e:
-        logger.error("❌  写入报告失败: %s", str(e))
+    except (OSError, UnicodeError) as exc:
+        logger.error("❌  写入报告失败: %s", str(exc))
         return None
 
 
@@ -165,23 +268,37 @@ def main() -> None:
     try:
         with open(args.input, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError) as e:
-        logger.error("❌  读取 JSON 失败: %s", str(e))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        logger.error("❌  读取 JSON 失败: %s", str(exc))
         sys.exit(1)
 
     # 兼容单篇 / 批量结果
+    has_failures = False
     if isinstance(data, list):
         for item in data:
+            if not isinstance(item, dict):
+                logger.warning("⚠️  跳过非对象数据项")
+                has_failures = True
+                continue
             if "error" in item:
                 logger.warning("⚠️  跳过 %s: %s", item.get("file", "unknown"), item["error"])
+                has_failures = True
                 continue
             meta = _extract_meta_from_item(item)
-            generate_report(meta, item, pdf_path=args.pdf_path, output_dir=args.output_dir)
+            if not generate_report(meta, item, pdf_path=args.pdf_path, output_dir=args.output_dir):
+                has_failures = True
     else:
+        if not isinstance(data, dict):
+            logger.error("❌  JSON 根节点必须是对象或数组")
+            sys.exit(1)
         if "error" in data:
             logger.error("❌  数据中包含错误: %s", data["error"])
             sys.exit(1)
-        generate_report(data, data, pdf_path=args.pdf_path, output_dir=args.output_dir)
+        if not generate_report(data, data, pdf_path=args.pdf_path, output_dir=args.output_dir):
+            has_failures = True
+
+    if has_failures:
+        sys.exit(1)
 
     logger.info("🎉  All done!")
 

@@ -1,0 +1,11 @@
+.env*
+.git/
+.github/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+pdfs/*
+outputs/*
+tests/
+TASKBOOK-batch3.md
+AGENTS.md
